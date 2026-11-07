@@ -32,9 +32,10 @@ reason back, so the session gets compacted before any expensive request goes
 out. Set CLAUDE_STALE_BLOCK=0 for advisory mode, which lets the prompt through
 and only injects a recommendation.
 
-Inside herdr the refusal can be made self-healing: the pane is addressable, so
-the hook types /compact into it and resends the refused prompt once the agent
-settles. See autocompact().
+Inside herdr the refusal can be made self-healing: the terminal is
+addressable (HC_TERMINAL_ID in the Herdr app, HERDR_PANE_ID in the herdr TUI),
+so the hook clears the input box, types /compact into it and resends the
+refused prompt once the agent settles. See autocompact().
 
 Blocking interacts sharply with CLAUDE_CACHE_TTL_SECONDS: at the 300s default,
 any five-minute pause on a large session will refuse your next prompt. Raise
@@ -51,6 +52,7 @@ Config (all optional):
   CLAUDE_STALE_SETTLE_SECONDS  re-check delay before acting, to let an
                             in-flight /compact finish writing; default 3, 0 off
   CLAUDE_STALE_AUTOCOMPACT  "0" to disable the herdr compact-and-resend
+                            (Herdr app via hc, or herdr TUI)
   CLAUDE_HOOKS_DEBUG        "1" to log decisions to stderr
 """
 
@@ -163,25 +165,69 @@ def inspect(path):
     return None, None
 
 
+def compact_script(env, which=shutil.which):
+    """Return (argv, target) for the detached compact-and-resend, or None.
+
+    Pure apart from `which`, so the test can check both backends. The Herdr
+    app (HC_TERMINAL_ID) wins over the herdr TUI (HERDR_ENV + HERDR_PANE_ID)
+    when both are set.
+
+    Both scripts first press ctrl+c. Claude Code puts a refused prompt back
+    into the input box, so /compact typed on top of it became
+    "<prompt>/compact" and compaction never ran. With text in the box,
+    ctrl+c clears it and nothing else; with an empty box, one press only
+    shows the exit hint.
+
+    Resend even if the wait fails (herdr answers agent_prompt_stalled when it
+    sees no state change, hc returns reason=timeout): losing the prompt is
+    worse than queueing it early, and a prompt queued mid-compact is exactly
+    what the settle re-check in main() already covers.
+    """
+    terminal = env.get("HC_TERMINAL_ID")
+    hc = which("hc")
+    if terminal and hc:
+        # hc send pastes, so a multi-line prompt arrives as one prompt.
+        # send --wait returns after the /compact turn ends (verified).
+        script = (
+            'sleep 2; "$1" keys "$2" ctrl+c >/dev/null 2>&1; '
+            '"$1" send --wait --timeout 900 "$2" /compact >/dev/null 2>&1; '
+            'exec "$1" send "$2" "$3"'
+        )
+        return ["/bin/sh", "-c", script, "sh", hc, terminal], f"hc terminal {terminal}"
+
+    pane = env.get("HERDR_PANE_ID")
+    herdr = which("herdr")
+    if pane and env.get("HERDR_ENV") == "1" and herdr:
+        script = (
+            'sleep 2; "$1" pane send-keys "$2" ctrl+c >/dev/null 2>&1; '
+            '"$1" agent prompt "$2" /compact --wait --until idle '
+            '--timeout 900000 >/dev/null 2>&1; exec "$1" agent prompt "$2" "$3"'
+        )
+        return ["/bin/sh", "-c", script, "sh", herdr, pane], f"herdr pane {pane}"
+
+    return None
+
+
 def autocompact(session_id, prompt):
     """Under herdr, drive the compact-and-resend by hand. True if it was launched.
 
-    The hook has no way to compact directly, but herdr exports the pane holding
-    this very Claude, so it can be typed into like any other: /compact, wait for
-    the agent to settle, resend the prompt that was just refused.
+    The hook has no way to compact directly, but herdr can address the
+    terminal that holds this very Claude, so it can be typed into like any
+    other: clear the box, /compact, wait for the agent to settle, resend the
+    prompt that was just refused. See compact_script() for both backends.
 
     Detached, because the parent has to exit(2) now - blocking here would leave
     Claude busy running the hook, and the /compact it is waiting on would sit in
     the input queue behind that. The sleep is the other half of that ordering:
     it lets the refusal land so /compact is submitted to an idle agent, which is
-    what makes --wait observe a real working -> idle transition rather than
+    what makes the wait observe a real working -> idle transition rather than
     matching the completion of the refused turn.
     """
-    pane = os.environ.get("HERDR_PANE_ID")
-    herdr = shutil.which("herdr")
-    if not (AUTOCOMPACT and pane and os.environ.get("HERDR_ENV") == "1" and herdr):
-        debug("no herdr pane to drive; leaving the compact to the user")
+    planned = compact_script(os.environ) if AUTOCOMPACT else None
+    if not planned:
+        debug("no herdr terminal to drive; leaving the compact to the user")
         return False
+    argv, target = planned
 
     marker = os.path.join(
         tempfile.gettempdir(), f"claude-stale-autocompact-{session_id}"
@@ -195,26 +241,13 @@ def autocompact(session_id, prompt):
     open(marker, "w").close()
 
     subprocess.Popen(
-        [
-            "/bin/sh",
-            "-c",
-            # Resend even if the wait fails (herdr answers agent_prompt_stalled
-            # when it sees no state change): losing the prompt is worse than
-            # queueing it early, and a prompt queued mid-compact is exactly what
-            # the settle re-check in main() already covers.
-            'sleep 2; "$1" agent prompt "$2" /compact --wait --until idle '
-            '--timeout 900000 >/dev/null 2>&1; exec "$1" agent prompt "$2" "$3"',
-            "sh",
-            herdr,
-            pane,
-            prompt,
-        ],
+        argv + [prompt],
         start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    debug(f"auto-compact dispatched to pane {pane}")
+    debug(f"auto-compact dispatched to {target}")
     return True
 
 
@@ -270,7 +303,7 @@ def main():
             payload.get("session_id", "unknown"), payload.get("prompt", "")
         )
         recovery = (
-            "This prompt was not submitted. Compacting this herdr pane now and "
+            "This prompt was not submitted. Compacting this herdr terminal now and "
             "resending it once that finishes - nothing to do."
             if driven
             else "This prompt was not submitted. Run /compact, then send it again."

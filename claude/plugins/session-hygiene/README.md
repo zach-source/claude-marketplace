@@ -26,9 +26,11 @@ the TTL to the cache you actually have.
 ## Test
 
 `python3 test-session-staleness.py` drives the whole herdr compact-and-resend path against a
-synthetic stale transcript with a fake `herdr` on `PATH`: it asserts the prompt is refused
-(exit 2) and that `/compact` and then the refused prompt are dispatched to `HERDR_PANE_ID`,
-in that order. The dispatch is detached and sleeps before typing, so the test polls rather
+synthetic stale transcript with a fake `hc` (Herdr app, `HC_TERMINAL_ID`) or `herdr` (herdr
+TUI, `HERDR_PANE_ID`) on `PATH`. It asserts that the prompt is refused (exit 2). Then it
+asserts that ctrl+c (to clear the refused prompt, which Claude Code puts back in the input
+box), `/compact` and the refused prompt are dispatched, in that order. The app wins when
+both env vars are set. The dispatch is detached and sleeps before typing, so the test polls rather
 than assuming it has run by the time the hook exits.
 
 No pytest needed — it runs standalone, and `nix flake check` runs it.
